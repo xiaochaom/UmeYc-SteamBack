@@ -5,7 +5,7 @@ from pathlib import Path
 from zipfile import ZipFile, ZIP_DEFLATED
 
 root = Path(__file__).resolve().parents[1]
-version = json.loads((root / "package.json").read_text())["version"]
+version = json.loads((root / "package.json").read_text(encoding="utf-8"))["version"]
 if not (root / "dist/index.js").is_file():
     raise SystemExit("缺少前端构建产物，请先执行 npm run build")
 output = root / "artifacts" / f"UmeYc-SteamBack-{version}.zip"
@@ -17,5 +17,5 @@ with ZipFile(output, "w", ZIP_DEFLATED) as archive:
         relative = path.relative_to(root).as_posix()
         if relative.startswith("defaults/py_modules/"):
             relative = relative.removeprefix("defaults/")
-        archive.write(path, "Steamback/" + relative)
+        archive.write(path, "UmeYc-SteamBack/" + relative)
 print(output)
