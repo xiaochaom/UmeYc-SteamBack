@@ -1,11 +1,12 @@
 import {
-  ButtonItem, PanelSection, PanelSectionRow,
+  ToggleField, ButtonItem, PanelSection, PanelSectionRow,
   quickAccessMenuClasses, showModal, ConfirmModal,
   Router, ModalRoot, DialogButton, TextField, Focusable, beforePatch
 } from "@decky/ui"
 import { FC, ReactNode, useState, useEffect } from "react"
 import { call, definePlugin, routerHook } from "@decky/api"
 import SteamID from "steamid"
+import { ManualGame } from "./components/manual"
 import { PanelDialog } from "./components/panel-dialog"
 import { SavePaths, PathDraft } from "./components/save-paths"
 import { CloudAccount, CloudGame, SniffDialog } from "./components/cloud"
@@ -13,7 +14,10 @@ import { CloudSaveIcon } from "./components/cloud-save-icon"
 import { installLaunchSync } from "./components/launch-sync"
 import { isCompatibilityTool } from "./game-filter"
 
+interface HourlyStatus { enabled: number[], errors: Record<number,string> }
 interface GameInfo {
+  manual?: boolean
+  shortcut?: boolean
   game_id: number
   game_name: string
   install_root: string
@@ -74,6 +78,7 @@ const dateText = (timestamp: number) => new Date(timestamp).toLocaleString("zh-C
 const saveType = (save: SaveInfo) => save.source === "cloud_download" ? "云端下载"
   : save.source === "before_cloud_sync" ? "同步前本地备份"
   : save.source === "before_restore" ? "恢复前本地备份"
+  : save.source === "hourly" ? "每小时自动备份"
   : save.is_undo ? "覆盖前本地备份" : "手动备份"
 // 新版 Decky RPC 使用位置参数，显式映射以避免对象键顺序影响调用。
 const parameterNames: Record<string, string[]> = {
@@ -86,7 +91,8 @@ const parameterNames: Record<string, string[]> = {
 async function rpc<T>(method: string, args: Record<string, unknown> = {}): Promise<T> {
   return call<unknown[], T>(method, ...parameterNames[method].map(name => args[name]))
 }
-async function ensureAccount() {
+async function ensureAccount() { await resolveAccount() }
+async function resolveAccount() {
   await accountReady
   // Decky can load before Steam has populated the current user. Re-read it on
   // every scan/backup, including after a backend restart or account change.
@@ -96,8 +102,8 @@ async function ensureAccount() {
       const sid = new SteamID(raw)
       if (sid.isValidIndividual()) {
         await rpc("set_account_id", { id_num: sid.accountid })
-        await call<[number[]], void>("sync_running_games", Router.RunningApps.map(a => Number(a.appid)))
-        return
+        await call<[number[]], void>("sync_running_games", Router.RunningApps.map(a => (Number(a.appid) >>> 0)))
+        return sid.accountid
       }
     }
     if (attempt < 19) await new Promise(resolve => setTimeout(resolve, 500))
@@ -115,13 +121,17 @@ async function installedGames(): Promise<GameInfo[]> {
     game_name: a.strAppName || `游戏 ${a.nAppID}`,
     install_root: f.strFolderPath
   })))
+  try {
+    const records = await call<[], GameInfo[]>("shortcut_games")
+    if (Array.isArray(records)) games.push(...records.map(g=>({...g,shortcut:true})))
+  } catch (e) { report(e) }
   const apps = (SteamClient as any).Apps
   if (typeof apps?.GetAllShortcuts === "function") {
-    const shortcuts = await apps.GetAllShortcuts()
+    const shortcuts = await Promise.resolve().then(() => apps.GetAllShortcuts()).catch(report)
     if (Array.isArray(shortcuts)) for (const shortcut of shortcuts) {
       const id = Number(shortcut?.appid) >>> 0
       if (id && shortcut?.data?.strAppName) games.push({
-        game_id: id, game_name: shortcut.data.strAppName, install_root: steamRoot
+        shortcut: true, game_id: id, game_name: shortcut.data.strAppName, install_root: steamRoot
       })
     }
   }
@@ -153,7 +163,7 @@ const SnapshotDetails: FC<{
       <p style={{ margin: 0, fontSize: 12, lineHeight: "18px", opacity: 0.75 }}>删除存档只删除备份，不会删除游戏当前存档。</p>
       {error && <p role="alert" style={{ margin: 0, fontSize: 12 }}>{error}</p>}
       <Focusable flow-children="row" style={{ display: "flex", gap: 12, flexShrink: 0 }}>
-        <DialogButton style={{ flex: "1 1 0", width: 0, minWidth: 0 }} disabled={busy || Router.RunningApps.some(a => Number(a.appid) === save.game_info.game_id)} onClick={onRestore}>
+        <DialogButton style={{ flex: "1 1 0", width: 0, minWidth: 0 }} disabled={busy || Router.RunningApps.some(a => (Number(a.appid) >>> 0) === save.game_info.game_id)} onClick={onRestore}>
           恢复存档
         </DialogButton>
         <DialogButton style={{ flex: "1 1 0", width: 0, minWidth: 0 }} disabled={busy} onClick={() => onDelete(() => closeModal?.())}>删除存档</DialogButton>
@@ -186,20 +196,25 @@ const Content: FC<{ side?: boolean }> = ({ side = false }) => {
     }
   }
   const [saves, setSaves] = useState<SaveInfo[]>([])
+  const [expanded,setExpanded] = useState([false,false])
   const [games, setGames] = useState<GameInfo[]>([])
   const [supported, setSupported] = useState<GameInfo[]>([])
   const [custom, setCustom] = useState<GameInfo[]>([])
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
+  const [hourly, setHourly] = useState<HourlyStatus>({enabled: [], errors: {}})
+  const [notice, setNotice] = useState("")
+  async function refreshHourly() { setHourly(await call<[], HourlyStatus>("hourly_status")) }
   async function refreshSaves() { setSaves(await rpc<SaveInfo[]>("get_saveinfos")) }
   async function refresh() {
     await ensureAccount()
-    const [installed, configured] = await Promise.all([installedGames(), rpc<GameInfo[]>("get_custom_games")])
+    await refreshHourly()
+    const [installed, configured, manual] = await Promise.all([installedGames(), rpc<GameInfo[]>("get_custom_games"),call<[],GameInfo[]>("manual_games")])
     const currentSaves = await rpc<SaveInfo[]>("get_saveinfos")
     setSaves(currentSaves)
-    const all = [...new Map([...currentSaves.map(s => s.game_info), ...installed, ...configured].map(g => [g.game_id, g])).values()]
-      .filter(game => !isCompatibilityTool(game.game_name))
+    const all = [...new Map([...currentSaves.map(s => s.game_info), ...configured, ...installed, ...manual].map(g => [g.game_id, g])).values()]
+      .filter(game => game.manual || !isCompatibilityTool(game.game_name))
       .sort((a, b) => a.game_name.localeCompare(b.game_name, "zh-CN"))
     setGames(all)
     setCustom(configured)
@@ -208,6 +223,8 @@ const Content: FC<{ side?: boolean }> = ({ side = false }) => {
   }
   async function action(work: () => Promise<unknown>) {
     setBusy(true)
+    setError("")
+    setNotice("")
     try { await work(); await refreshSaves() }
     catch (e) { report(e); setError(String(e)) }
     finally { setBusy(false) }
@@ -219,7 +236,7 @@ const Content: FC<{ side?: boolean }> = ({ side = false }) => {
   }, [])
   useEffect(() => {
     refresh().catch(e => setError(String(e))).finally(() => setLoading(false))
-    const timer = window.setInterval(() => refreshSaves().catch(console.error), 5000)
+    const timer = window.setInterval(() => Promise.all([refreshSaves(), refreshHourly()]).catch(report), 5000)
     return () => window.clearInterval(timer)
   }, [])
   function configure(initial?: GameInfo) {
@@ -232,7 +249,7 @@ const Content: FC<{ side?: boolean }> = ({ side = false }) => {
     showSaveDialog(<ConfirmModal strTitle="恢复存档"
       strDescription={`将「${si.game_info.game_name}」恢复到 ${dateText(si.timestamp)} 的备份。请先退出游戏；恢复前会保存可撤销备份。${si.note ? `备注：${si.note}` : ""}`}
       strOKButtonText="确认恢复" strCancelButtonText="取消" onOK={() => action(async () => {
-        if (Router.RunningApps.some(a => Number(a.appid) === si.game_info.game_id)) throw new Error("请先退出游戏再恢复存档")
+        if (Router.RunningApps.some(a => (Number(a.appid) >>> 0) === si.game_info.game_id)) throw new Error("请先退出游戏再恢复存档")
         await rpc("do_restore", { save_info: { filename: si.filename } })
         await refresh()
       })} />)
@@ -267,13 +284,32 @@ const Content: FC<{ side?: boolean }> = ({ side = false }) => {
     const configured = custom.find(g => g.game_id === game.game_id)
     const detected = supported.find(g => g.game_id === game.game_id)
     const paths = configured?.paths || Object.keys(detected?.save_games_roots || {})
-    return paths.length ? `${configured ? "自选存档路径" : "自动识别的存档路径"}：\n${paths.join("\n")}` : "未找到存档路径，请自行选择"
+    return paths.length ? `${configured ? "自选存档路径" : "自动识别的存档路径"}：\n${paths.join("\n")}` : "未找到存档路径，请点击下方查找存档位置"
   }
   const pathStyle = { whiteSpace: "pre-wrap" as const, overflowWrap: "anywhere" as const, margin: "8px 0", fontSize: 12, opacity: 0.75 }
   if (side && draft) return <SavePaths draft={draft} games={games} custom={custom} home={userHome} onDraft={setDraft}
     onCancel={() => setDraft(null)} onSaved={async () => { await refresh(); setDraft(null) }} />
   if (side && selectedGameId !== null && loading && games.length === 0) return <p style={{ padding: "0 16px" }}>正在读取存档…</p>
-  const selectedGame = games.find(g => g.game_id === selectedGameId)
+  const running = [...new Map(Router.RunningApps.map(app => {
+    const id = Number(app.appid) >>> 0
+    const game: GameInfo = games.find(g => g.game_id === id) || {
+      game_id: id, game_name: (app as any).display_name || `游戏 ${id}`, install_root: steamRoot
+    }
+    return [id, game] as const
+  })).values()].filter(g => g.game_id && !isCompatibilityTool(g.game_name))
+  function hourlySwitch(game: GameInfo) {
+    if (game.game_id > 0xffffffff) return null
+    return <PanelSectionRow>
+      <ToggleField label="每小时自动备份到本地" checked={hourly.enabled.includes(game.game_id)}
+        description="仅在此游戏运行时生效，退出后停止" disabled={busy || loading}
+        onChange={enabled => action(async () => {
+          const account = await resolveAccount()
+          setHourly(await call<[number, GameInfo, boolean], HourlyStatus>("set_hourly", account, game, enabled))
+        })} />
+      {hourly.errors[game.game_id] && <div role="alert" style={{color:"#ffaaaa"}}>上次自动备份失败：{hourly.errors[game.game_id]}</div>}
+    </PanelSectionRow>
+  }
+  const selectedGame = [...games, ...running].find(g => g.game_id === selectedGameId)
   if (side && selectedGame) {
     const gameSaves = saves.filter(s => s.game_info.game_id === selectedGame.game_id)
     gameSaves.sort((a, b) => b.timestamp - a.timestamp)
@@ -309,28 +345,54 @@ const Content: FC<{ side?: boolean }> = ({ side = false }) => {
       <div role="separator" aria-label="本地存档与云存档分隔线"
         style={{ height: 1, backgroundColor: "#758292", margin: "18px 0", flexShrink: 0 }} />
       <PanelSection title={`本地存档（${gameSaves.length}）`}>
+        {hourlySwitch(selectedGame)}
         <div style={{ paddingBottom: 12 }}>
           <DialogButton disabled={busy || !available} style={{ width: "100%" }}
             onClick={() => action(() => backup(selectedGame))}>备份到本地</DialogButton>
         </div>
         {gameSaves.length ? gameSaves.map(snapshot) : <p style={{ padding: "0 16px" }}>暂无备份。选择存档路径后，点击“备份到本地”保存第一份。</p>}
-        <p style={{ padding: "0 16px", fontSize: 12, opacity: 0.7 }}>本地备份手动保存，所有记录持续保留。删除存档只删除备份，不会删除游戏当前存档。</p>
+        <p style={{ padding: "0 16px", fontSize: 12, opacity: 0.7 }}>手动和自动备份均持续保留，请留意剩余空间。删除存档只删除备份，不会删除游戏当前存档。</p>
       </PanelSection>
     </PanelDialog>
   }
   if (side) return null
+  const groups: GameInfo[][] = [[],[]]
+  for (const g of games) groups[g.manual || g.shortcut || g.game_id >= 0x80000000 ? 1 : 0].push(g)
   return <div>
+    {!loading && running.map(game => {
+      const latest = Math.max(0, ...saves.filter(s => s.game_info.game_id === game.game_id).map(s => s.timestamp))
+      return <PanelSection key={game.game_id} title="正在运行">
+        <PanelSectionRow><ButtonItem layout="below" disabled={busy} onClick={() => setSelectedGameId(game.game_id)}>{game.game_name}</ButtonItem></PanelSectionRow>
+        <PanelSectionRow><ButtonItem layout="below" disabled={busy} onClick={() => action(async () => {
+          await backup(game)
+          setNotice(`「${game.game_name}」已备份到本地`)
+        })}>立即备份到本地</ButtonItem></PanelSectionRow>
+        <div style={{...pathStyle, padding:"0 16px"}}>{latest ? `最近备份：${dateText(latest)}` : "暂无本地备份"}
+          {!supported.some(g => g.game_id === game.game_id) && <div>未检测到存档，请先在游戏内保存，或点击游戏名设置路径。</div>}
+        </div>
+        {hourlySwitch(game)}
+      </PanelSection>
+    })}
+    {notice && <p role="status" style={{padding:"0 16px"}}>{notice}</p>}
     <PanelSection>
-      <PanelSectionRow><CloudAccount showDialog={showSaveDialog} /></PanelSectionRow>
       <PanelSectionRow><ButtonItem layout="below" disabled={busy || loading} onClick={() => action(refresh)}>刷新</ButtonItem></PanelSectionRow>
+      <PanelSectionRow><ButtonItem layout="below" disabled={busy || loading} onClick={() => showSaveDialog(
+        <ManualGame home={userHome} prepare={ensureAccount} refresh={async()=>{await refresh();setExpanded(old=>[old[0],true])}} />
+      )}>手动添加游戏</ButtonItem></PanelSectionRow>
     </PanelSection>
-    {error && <p role="alert" style={{ padding: "0 16px", color: "#ffaaaa" }}>加载失败：{error}</p>}
-    {loading ? <p style={{ padding: "0 16px" }}>正在读取游戏…</p> : games.length > 0 && <PanelSection title={`游戏列表（${games.length}）`}>
-      {games.map(game => <PanelSectionRow key={game.game_id}>
-        <ButtonItem layout="below" disabled={busy} aria-label={`打开游戏存档 ${game.game_id}`} onClick={() => setSelectedGameId(game.game_id)}>{game.game_name}</ButtonItem>
-      </PanelSectionRow>)}
+    {error && <p role="alert" style={{ padding: "0 16px", color: "#ffaaaa" }}>操作失败：{error}</p>}
+    {loading ? <p style={{ padding: "0 16px" }}>正在读取游戏…</p> : <PanelSection title={`游戏列表（${games.length}）`}>
+      {groups.map((items,i) => <div key={i}>
+        <PanelSectionRow><ButtonItem layout="below" aria-expanded={expanded[i]} onClick={()=>setExpanded(old=>old.map((v,j)=>i===j?!v:v))}>
+          {`${expanded[i]?"▼":"▶"} ${i?"非STEAM":"STEAM"} 游戏（${items.length}）`}
+        </ButtonItem></PanelSectionRow>
+        {expanded[i] && items.length===0 && <p style={{padding:"0 16px",opacity:0.75}}>暂无游戏</p>}
+        {expanded[i] && items.map(game => <PanelSectionRow key={game.game_id}>
+          <ButtonItem layout="below" disabled={busy} aria-label={`打开游戏存档 ${game.game_id}`} onClick={() => setSelectedGameId(game.game_id)}>{game.game_name}</ButtonItem>
+        </PanelSectionRow>)}
+      </div>)}
     </PanelSection>}
-    {!loading && games.length === 0 && <p style={{ padding: "0 16px" }}>暂无游戏，请刷新列表。</p>}
+    <PanelSection><PanelSectionRow><CloudAccount showDialog={showSaveDialog} /></PanelSectionRow></PanelSection>
   </div>
 }
 
@@ -382,7 +444,7 @@ export default definePlugin(() => {
   // This observer lives for the plugin's entire lifetime, including while the
   // QAM and all plugin modals are closed. Ignore apps already stopped at load.
   let disposed = false, scanning = false
-  let observed = new Set(Router.RunningApps.map(a => Number(a.appid)))
+  let observed = new Set(Router.RunningApps.map(a => (Number(a.appid) >>> 0)))
   let observedAccount = ""
   const observeGames = async () => {
     if (disposed || scanning) return
@@ -392,8 +454,10 @@ export default definePlugin(() => {
       const raw = App.m_CurrentUser?.strSteamID || "0"
       const sid = new SteamID(raw)
       if (!sid.isValidIndividual()) return
-      const next = new Set(Router.RunningApps.map(a => Number(a.appid)))
+      const next = new Set(Router.RunningApps.map(a => (Number(a.appid) >>> 0)))
       await rpc("set_account_id", { id_num: sid.accountid })
+      if (next.size || observed.size || observedAccount !== raw)
+        await call<[number, number[]], void>("hourly_tick", sid.accountid, [...next]).catch(report)
       if (observedAccount !== raw) {
         observedAccount = raw
         observed = next

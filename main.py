@@ -1,4 +1,8 @@
 import logging
+import json
+import time
+from pathlib import Path
+from steamback.custom import write_json
 import os
 import asyncio
 import steamback
@@ -6,6 +10,8 @@ import decky
 from steamback.browser import list_save_files
 from steamback.cloud import CloudService
 from steamback.sniff import SaveSniffer
+from steamback.shortcuts import shortcuts
+from steamback.manual import catalog, register
 
 logger = decky.logger
 
@@ -56,6 +62,80 @@ def get_engine() -> object:
 
 
 class Plugin:
+    def __init__(self):
+        self.hourly_account = None
+        self.settings = {}
+        self.due = {}
+        self.failures = {}
+
+    def _hourly_config(self, account):
+        if account != current_account():
+            raise ValueError("Steam 账号已变化，请刷新")
+        path = Path(get_engine().config.app_data_dir) / f"hourly-{account}.json"
+        if self.hourly_account != account:
+            self.settings = json.loads(path.read_text(encoding="utf8")) if path.exists() else {}
+            self.hourly_account = account
+            self.due.clear()
+            self.failures.clear()
+        return path
+
+    async def hourly_status(self):
+        self._hourly_config(current_account())
+        return {"enabled": list(map(int, self.settings)), "errors": self.failures.copy()}
+
+    async def set_hourly(self, account: int, game: dict, enabled: bool):
+        path = self._hourly_config(account)
+        gid = game["game_id"]
+        if type(gid) is not int or not 0 < gid <= 0xffffffff or type(enabled) is not bool:
+            raise ValueError("请使用 Steam 可识别的游戏编号")
+        updated = self.settings.copy()
+        if enabled:
+            updated[str(gid)] = {k: game[k] for k in ("game_id", "game_name", "install_root")}
+        else:
+            updated.pop(str(gid), None)
+        write_json(path, updated)
+        self.settings = updated
+        self.due.pop(gid, None)
+        self.failures.pop(gid, None)
+        return await self.hourly_status()
+
+    async def hourly_tick(self, account: int, running: list):
+        self._hourly_config(account)
+        active = set(running).intersection(map(int, self.settings))
+        for gid in self.due.keys() - active:
+            del self.due[gid]
+        now = time.monotonic()
+        for gid in active:
+            if self.hourly_account != account or current_account() != account:
+                break
+            game = self.settings.get(str(gid))
+            if not game or now < self.due.setdefault(gid, now + 3600):
+                continue
+            deadline = now + 3600
+            self.due[gid] = deadline
+            service = get_cloud()
+            engine = service.isolated_engine(account)
+
+            def snapshot():
+                with service.lock:
+                    if (self.hourly_account != account or current_account() != account
+                            or self.due.get(gid) != deadline):
+                        return
+                    if not asyncio.run(engine.do_backup(game, hourly=True)):
+                        raise ValueError("未找到存档，请检查存档路径")
+
+            try:
+                await asyncio.to_thread(snapshot)
+                error = None
+            except Exception as exc:
+                logger.exception("游戏 %s 定时备份失败", gid)
+                error = str(exc)
+            if self.hourly_account == account and self.due.get(gid) == deadline:
+                if error:
+                    self.failures[gid] = error
+                else:
+                    self.failures.pop(gid, None)
+
 
     async def quark_account(self):
         return await asyncio.to_thread(get_cloud().account_status)
@@ -137,6 +217,7 @@ class Plugin:
         if running:
             service.running.add(key)
         else:
+            self.due.pop(int(game_id), None)
             service.running.discard(key)
             if was_running:
                 game = await asyncio.to_thread(service.auto_game, account, game_id)
@@ -145,6 +226,21 @@ class Plugin:
                         service.start_job(account, game, "upload", automatic=True)
                     except ValueError as error:
                         await asyncio.to_thread(service.record_activity, account, game, {"state": "error", "message": str(error)})
+
+    async def manual_games(self):
+        _, games = await asyncio.to_thread(catalog, get_engine(), current_account())
+        return list(games.values())
+
+    async def add_manual_game(self, name: str, location: str, appid: str):
+        return await asyncio.to_thread(register, get_engine(), current_account(), name, location, appid)
+
+    async def shortcut_games(self):
+        records = await asyncio.to_thread(shortcuts, get_engine(), current_account())
+        return [{"game_id": k, "game_name": v["appname"], "install_root": get_engine().get_steam_root()}
+                for k, v in records.items()]
+
+    async def sniff_existing(self, game_info: dict):
+        return await asyncio.to_thread(get_sniffer().existing, game_info, current_account())
 
     async def sniff_start(self, game_info: dict):
         account = current_account()

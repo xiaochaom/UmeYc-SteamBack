@@ -3,6 +3,8 @@ import os
 from pathlib import Path
 import threading
 import time
+from .manual import catalog, matched_roots
+from .shortcuts import shortcuts, shortcut_roots
 
 
 class SaveSniffer:
@@ -18,15 +20,29 @@ class SaveSniffer:
         self.sessions = {}
         self.lock = threading.RLock()
 
-    def roots(self, game, account):
+    def roots(self, game, account, focused=False):
         steam = Path(self.engine.get_steam_root())
         install = Path(game["install_root"])
         roots = [steam / "userdata" / str(account) / str(game["game_id"])]
-        for library in dict.fromkeys([steam, install]):
-            roots.append(library / "steamapps/compatdata" / str(game["game_id"]) / "pfx/drive_c/users/steamuser")
+        try:
+            libraries = [Path(p) for p in self.engine._get_all_library() if Path(p).is_absolute()]
+        except (OSError, UnicodeError):
+            libraries = []
+        for library in dict.fromkeys([steam, install, *libraries]):
+            drive = library / "steamapps/compatdata" / str(int(game["game_id"])) / "pfx/drive_c"
+            roots.extend([drive / "users/steamuser", drive / "users/Public", drive / "ProgramData"])
+        entry = shortcuts(self.engine, account).get(int(game["game_id"]))
+        if entry:
+            roots.extend(shortcut_roots(entry, self.home))
+        _, records = catalog(self.engine, account)
+        manual = records.get(str(game['game_id']))
+        if manual:
+            roots.extend(matched_roots(manual, self.home, dict.fromkeys([steam, install, *libraries])))
         directory = self.engine._parse_installdir(game)
         if directory:
             roots.append(install / "steamapps/common" / directory)
+        if focused:
+            return list(dict.fromkeys(p.resolve() for p in roots))
         roots += [self.home / name for name in (".local/share", ".config", "Documents", "Saved Games")]
         return list(dict.fromkeys(p.resolve() for p in roots))
 
@@ -61,6 +77,22 @@ class SaveSniffer:
                         truncated = True
                         return result, truncated
         return result, truncated
+
+    def existing(self, game, account):
+        files, truncated = self.scan(self.roots(game, account, focused=True))
+        candidates = []
+        for name, (modified, size) in files.items():
+            p = Path(name)
+            strong = p.suffix.lower() in {".sav", ".save", ".sl2", ".ess", ".rpgsave", ".srm", ".savegame", ".rmmzsave", ".fos"}
+            folder = any(part.lower() in {"save", "saves", "savedata", "savegame", "savegames",
+                                          "saved games", "save data", "存档"} for part in p.parent.parts)
+            if size and (strong or folder or (p.stem.lower().startswith(("save", "slot", "progress"))
+                                             and p.suffix.lower() in {".dat", ".bin", ".json", ".xml"})):
+                candidates.append(dict(path=name, modified=modified // 1000000, size=size,
+                                       score=5 * int(strong) + 3 * int(folder)))
+        candidates.sort(key=lambda c: (-c["score"], -c["modified"], c["path"]))
+        return dict(state="existing", candidates=candidates[:200], truncated=truncated or len(candidates)>200,
+                    message="仅列出疑似存档，请核对路径和时间。确认后将替换该游戏的自选路径。")
 
     def begin(self, game, account):
         with self.lock:

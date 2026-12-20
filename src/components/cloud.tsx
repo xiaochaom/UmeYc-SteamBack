@@ -12,7 +12,7 @@ const timeText = (time?: number | null) => time == null ? '暂无存档' : new D
 const textStyle = { fontSize: 12, opacity: 0.8, overflowWrap: 'anywhere' as const, margin: '8px 0' }
 const rowStyle = { display: 'flex', gap: 8, marginTop: 8 }
 const buttonStyle = { flex: 1, width: 0, minWidth: 0 }
-const running = (id: number) => Router.RunningApps.some(a => Number(a.appid) === id)
+const running = (id: number) => Router.RunningApps.some(a => (Number(a.appid) >>> 0) === id)
 
 const QuarkLogin: FC<{ onLogin: () => void; closeModal?: () => void }> = ({ onLogin, closeModal }) => {
   const [attempt, setAttempt] = useState(0)
@@ -187,13 +187,13 @@ export const CloudGame: FC<{ game: CloudGameInfo; localTime?: number | null; ava
 
 type Candidate = { path: string; modified: number; size: number }
 type SniffState = { state: string; candidates?: Candidate[]; truncated?: boolean; message?: string }
-export const SniffDialog: FC<{ game: CloudGameInfo; prepare: () => Promise<void>; onChanged: () => Promise<void>; closeModal?: () => void }> =
-({ game, prepare, onChanged, closeModal }) => {
+export const SniffDialog: FC<{ autoScan?: boolean; game: CloudGameInfo; prepare: () => Promise<void>; onChanged: () => Promise<void>; closeModal?: () => void }> =
+({ game, prepare, onChanged, closeModal, autoScan }) => {
   const [state, setState] = useState<SniffState>({ state: 'idle' })
   const [selected, setSelected] = useState<string[]>([])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  useEffect(() => { void prepare().then(() => call<[CloudGameInfo], SniffState>('sniff_status', game)).then(setState).catch(e => setError(String(e))) }, [])
+  useEffect(() => { if(autoScan){ void run('sniff_existing'); return } void prepare().then(() => call<[CloudGameInfo], SniffState>('sniff_status', game)).then(setState).catch(e => setError(String(e))) }, [])
   async function run(method: string) {
     setBusy(true); setError(''); setSelected([])
     try {
@@ -204,14 +204,17 @@ export const SniffDialog: FC<{ game: CloudGameInfo; prepare: () => Promise<void>
   }
   return <ModalRoot closeModal={closeModal} onCancel={closeModal} bCloseAfterOK={false}>
     <Focusable flow-children="column" style={{ maxHeight: 'calc(100vh - 100px)', overflowY: 'auto' }}>
-      <h2 style={{ margin: '0 0 8px', fontSize: 20 }}>查找存档位置</h2>
+      <h2 style={{ margin: '0 0 8px', fontSize: 20 }}>查找存档位置 · {game.game_name}</h2>
+      {busy && <div role="status">正在检查存档，请稍候…</div>}
       <div style={textStyle}>先退出游戏并开始查找，再进入游戏保存一次进度，退出后点击“完成查找”。结果需自行确认。</div>
+      {state.state !== 'watching' && <DialogButton style={{width: '100%', marginTop: 8}} disabled={busy} onClick={() => run('sniff_existing')}>扫描已有存档（含非 Steam 游戏）</DialogButton>}
       {state.message && <div role="status" style={textStyle}>{state.message}</div>}
       <Focusable flow-children="row" style={rowStyle}>
-        <DialogButton style={buttonStyle} disabled={busy} onClick={() => run('sniff_start')}>{state.state === 'idle' ? '开始查找' : '重新开始'}</DialogButton>
-        <DialogButton style={buttonStyle} disabled={busy || state.state === 'idle'} onClick={() => run('sniff_finish')}>完成查找</DialogButton>
+        <DialogButton style={buttonStyle} disabled={busy} onClick={() => run('sniff_start')}>{state.state === 'idle' || state.state === 'existing' ? '开始查找' : '重新开始'}</DialogButton>
+        <DialogButton style={buttonStyle} disabled={busy || state.state === 'idle' || state.state === 'existing'} onClick={() => run('sniff_finish')}>完成查找</DialogButton>
       </Focusable>
       {state.truncated && <div style={textStyle}>扫描范围或候选数量已达上限，结果可能不完整；也可通过“选择路径”手动指定。</div>}
+      {state.state === 'existing' && !state.candidates?.length && <div style={textStyle}>未发现已有存档，请用“开始查找”对比保存前后的文件，或手动选择路径。</div>}
       {state.state === 'ready' && !state.candidates?.length && <div style={textStyle}>未发现变更文件，请确认游戏确实保存了进度，或手动选择路径。</div>}
       {state.candidates?.map(file => <DialogButton key={file.path} disabled={busy} style={{ width: '100%', textAlign: 'left', marginTop: 8 }} onClick={() =>
         setSelected(old => old.includes(file.path) ? old.filter(p => p !== file.path) : [...old, file.path])}>

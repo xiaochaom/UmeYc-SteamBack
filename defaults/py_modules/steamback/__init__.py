@@ -702,7 +702,7 @@ class Engine(CustomSaves):
     SaveInfo is a dict with filename, game_id, timestamp, is_undo
     game_info is a dict of game_id and install_root
     """
-    async def do_backup(self, game_info: dict, dry_run: bool = False) -> dict:
+    async def do_backup(self, game_info: dict, dry_run: bool = False, *, hourly=False) -> dict:
         logger.info(f'正在尝试备份：{game_info}')
         custom_info = self._custom_plan(game_info)
         if custom_info is not None:
@@ -720,6 +720,8 @@ class Engine(CustomSaves):
 
         if not dry_run:
             saveInfo = self._create_savedir(game_info)
+            if hourly:
+                saveInfo["source"] = "hourly"
             if fingerprint is not None:
                 saveInfo["fingerprint"] = fingerprint
             self._copy_all_to_saveinfo(saveInfo, rcf)

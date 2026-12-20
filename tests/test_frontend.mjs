@@ -61,6 +61,9 @@ async function harness(options = {}) {
       switch (method) {
         case 'get_path_context': return { home: '/home/deck', steam_root: '/Steam', backup_root: '/home/deck/homebrew/data/Steamback/saves2' };
         case 'set_account_id': return null;
+        case 'hourly_tick': return null;
+        case 'hourly_status': return { enabled: options.enabled || [], errors: {} };
+        case 'set_hourly': return { enabled: options.enabled = args[2] ? [args[1].game_id] : [], errors: {} };
         case 'sync_running_games': return null;
         case 'game_lifetime': return null;
         case 'quark_account': return cloudAuth;
@@ -73,6 +76,10 @@ async function harness(options = {}) {
         case 'cloud_set_auto': cloudAuto = args[1]; return cloudAuto;
         case 'cloud_start': cloudJob = { id: 'job1', state: 'running', message: '正在同步…' }; return cloudJob;
         case 'cloud_job': return cloudJob;
+        case 'manual_games': return options.manual || [];
+        case 'add_manual_game': return (options.manual=[{game_name:args[0],game_id:5000000000,manual:true,install_root:'/Steam'}])[0];
+        case 'shortcut_games': return [];
+        case 'sniff_existing': return { state: 'existing', candidates: [{ path: '/home/deck/game/slot.sav', modified: 123, size: 10 }] };
         case 'sniff_status': return { state: 'idle' };
         case 'sniff_start': return { state: 'watching', message: '请保存进度后退出游戏' };
         case 'sniff_finish': return { state: 'ready', candidates: [
@@ -166,6 +173,7 @@ async function harness(options = {}) {
   effects.splice(0).forEach(effect => effect());
   await new Promise(resolve => setImmediate(resolve));
   function manage() {
+    find(render(plugin.content),'ButtonItem',p=>p.children.join('').startsWith('▶ STEAM '))?.props.onClick();
     find(render(plugin.content), 'ButtonItem', p => p['aria-label'] === '打开游戏存档 42').props.onClick();
     const manager = render(modal);
     page = nodes(manager).find(n => typeof n.type === 'function' && n.props.side);
@@ -259,6 +267,8 @@ test('统一列出 Steam 与非 Steam 游戏，保留兼容层过滤且不判断
     { nAppID: 44, strAppName: 'Proton - Experimental' }, { nAppID: 45, strAppName: 'GE-Proton9-25' },
     { nAppID: 46, strAppName: 'Steam Linux Runtime 3.0 (sniper)' }, { nAppID: 47, strAppName: 'Proton Pulse' }
   ] });
+  h.button(h.render(),'▶ STEAM 游戏（3）').props.onClick();
+  h.button(h.render(),'▶ 非STEAM 游戏（1）').props.onClick();
   const tree = h.render();
   const names = h.nodes(tree).filter(n => n.type === 'ButtonItem').map(n => n.props.children.join(''));
   assert.ok(names.includes('Proton Pulse'));
@@ -295,13 +305,18 @@ test('账号持续未就绪时不扫描错误目录，账号就绪后可以刷�
   assert.ok(h.calls.some(c => c.method === 'find_supported'));
 });
 
-test('首页仅刷新与游戏列表，点击游戏打开 Steam 原生存档弹窗，仅手动备份', async () => {
+test('首页分组折叠与手动添加，点击游戏打开 Steam 原生存档弹窗，仅手动备份', async () => {
   const h = await harness();
   const tree = h.render();
   assert.ok(h.button(tree, '刷新'));
   assert.ok(h.find(tree, 'PanelSection', p => p.title === '游戏列表（2）'));
-  assert.ok(h.button(tree, '测试游戏'));
-  assert.ok(h.button(tree, '非 Steam 游戏'));
+  assert.ok(h.button(tree,'手动添加游戏'));
+  assert.ok(!h.button(tree,'测试游戏'));
+  assert.ok(!h.button(tree,'非 Steam 游戏'));
+  h.button(tree,'▶ STEAM 游戏（1）').props.onClick();
+  assert.ok(h.button(h.render(),'测试游戏'));
+  h.button(h.render(),'▼ STEAM 游戏（1）').props.onClick();
+  assert.ok(!h.button(h.render(),'测试游戏'));
   assert.equal(h.nodes(tree).filter(n => n.type === 'ToggleField').length, 0);
   assert.equal(h.listener, undefined);
   assert.equal(h.calls.filter(c => c.method === 'do_backup').length, 0);
@@ -659,4 +674,58 @@ test('手动同步先刷新两端时间，关闭不写入，明确选择后才�
     }
     h.plugin.onDismount();
   }
+});
+
+test('扫描已有存档，用户确认前不会配置路径', async () => {
+  const h = await harness(); h.manage(); await h.flush();
+  // Open the actual component through a no-path game's management button.
+  const cloud = h.child('CloudGame');
+  const SniffDialog = h.sniffType();
+  const dialog = { type: SniffDialog, props: { game: cloud.props.game, prepare: cloud.props.prepare, onChanged: cloud.props.onChanged, closeModal() {} } };
+  h.render(dialog); await h.flush();
+  let tree = h.render(dialog);
+  await h.find(tree, 'DialogButton', p => p.children.includes('扫描已有存档（含非 Steam 游戏）')).props.onClick();
+  assert.equal(h.calls.filter(c => c.method === 'set_custom_game').length, 0);
+  tree = h.render(dialog);
+  const candidate = h.find(tree, 'DialogButton', p => h.nodes({ props: p }).some(n => n.props?.children?.includes('/home/deck/game/slot.sav')));
+  assert.ok(candidate); candidate.props.onClick();
+  tree = h.render(dialog);
+  await h.find(tree, 'DialogButton', p => p.children.includes('使用所选存档')).props.onClick();
+  assert.deepEqual(Array.from(h.calls.findLast(c => c.method === 'set_custom_game').args[1]), ['/home/deck/game/slot.sav']);
+});
+
+test('手动添加后自动扫描并展开非 STEAM 分组', async () => {
+  const h=await harness();
+  h.button(h.render(),'手动添加游戏').props.onClick();
+  const modal=h.modal();
+  const form=h.render(modal);
+  h.find(form,'TextField',p=>p.label==='游戏名称').props.onChange({target:{value:'NewGame'}});
+  await h.find(h.render(modal),'DialogButton',p=>p.children.includes('添加并查找存档')).props.onClick();
+  const dialog=h.render(modal);
+  assert.equal(dialog.props.autoScan,true);
+  h.render(dialog); await h.flush();
+  assert.ok(h.calls.some(c=>c.method==='sniff_existing' && c.args[0].game_id===5000000000));
+  assert.ok(h.button(h.render(),'NewGame'));
+  assert.ok(h.button(h.render(),'▼ 非STEAM 游戏（2）'));
+  assert.ok(!h.calls.some(c=>c.method==='set_custom_game'));
+});
+
+test('运行卡片识别第三方游戏，手动备份与每小时开关独立，退出后移除', async () => {
+  const h = await harness();
+  h.running.push({appid: -1});
+  await h.tick();
+  let tree = h.render();
+  assert.ok(h.button(tree,'非 Steam 游戏'));
+  await h.button(tree,'立即备份到本地').props.onClick();
+  assert.equal(h.calls.findLast(c=>c.method==='do_backup').args[0].game_id,4294967295);
+  const toggle = () => h.find(h.render(),'ToggleField',p=>p.label==='每小时自动备份到本地');
+  assert.equal(toggle().props.checked,false);
+  await toggle().props.onChange(true);
+  assert.equal(toggle().props.checked,true);
+  await h.sideMenu(0);
+  assert.equal(h.calls.findLast(c=>c.method==='hourly_tick').args[1][0],4294967295);
+  h.running.length=0;
+  await h.tick();
+  assert.ok(!h.button(h.render(),'立即备份到本地'));
+  h.plugin.onDismount();
 });
